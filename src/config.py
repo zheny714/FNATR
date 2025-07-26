@@ -82,6 +82,7 @@ class Arguments(TrainingArguments):
     fn_kk_threshold: float = field(default=False, metadata={"help": "the threshold to remove false negatives based on passage-passage similarity"})
     embedding_dedup_threshold: float = field(default=False, metadata={"help": "the threshold to remove duplicates based on passage-passage similarity"})
     use_softmax_loss: bool = field(default=True, metadata={"help": "use softmax loss"})
+    ccr_beta: float = field(default=0.0, metadata={"help": "beta parameter for contrastive confidence regularizer (0.0 disables CCR)"})
     aux_loss_additional_positives_weight: float = field(default=0, metadata={"help": "weight for auxiliary loss between the query and the additional positives"})
     aux_loss_consistency_positives_weight: float = field(default=0, metadata={"help": "weight for auxiliary loss between the primary positive and the additional positives"})
 

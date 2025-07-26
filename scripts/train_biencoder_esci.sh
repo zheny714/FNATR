@@ -25,7 +25,7 @@ deepspeed src/train_biencoder.py --deepspeed ds_config.json \
     --seed 1234 \
     --do_train \
     --fp16 \
-    --train_file "${DATA_DIR}/train_w_negatives.jsonl" \
+    --train_file "${DATA_DIR}/train.jsonl" \
     --validation_file "${DATA_DIR}/test.jsonl" \
     --q_max_len 32 \
     --p_max_len 144 \
@@ -53,6 +53,7 @@ deepspeed src/train_biencoder.py --deepspeed ds_config.json \
     --n_hard_neg ${N_HARD} \
     --n_rand_neg 0 \
     --n_other_neg 0 \
+    --ccr_beta ${CCR_BETA} \
     --fn_kk_threshold ${FN} \
     --other_neg_sampling_strategy None \
     --add_qq_regularization False \

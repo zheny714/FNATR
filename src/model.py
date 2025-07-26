@@ -26,9 +26,19 @@ class BiencoderOutput(ModelOutput):
     labels: Optional[Tensor] = None
     scores: Optional[Tensor] = None
 
-def softmax_loss(scores, labels):
+def softmax_loss(scores, labels, beta=0.0):
     log_softmax = F.log_softmax(scores, dim=1)
-    return -torch.mean(torch.gather(log_softmax, dim=1, index=labels.unsqueeze(1)).sum(dim=1), dim=0)
+
+    # Original softmax loss per query
+    positive_log_probs = torch.gather(log_softmax, dim=1, index=labels.unsqueeze(1)).sum(dim=1)
+
+    # Confidence regularizer (CCR) per query
+    if beta > 0:
+        ccr_term = -beta * torch.mean(log_softmax, dim=1)  # Average log-prob across all pairs for each query
+        combined_loss_per_query = -positive_log_probs + ccr_term
+        return torch.mean(combined_loss_per_query)
+    else:
+        return -torch.mean(positive_log_probs)
 
 class BiencoderModel(nn.Module):
     def __init__(self, args: Arguments,
@@ -42,7 +52,8 @@ class BiencoderModel(nn.Module):
             self.lm_q.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
             self.lm_p.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
         if args.use_softmax_loss:
-            self.loss_func = softmax_loss
+            from functools import partial
+            self.loss_func = partial(softmax_loss, beta=args.ccr_beta)
         else:
             self.loss_func = nn.CrossEntropyLoss(reduction='mean')
         self.kl_loss_fn = torch.nn.KLDivLoss(reduction="batchmean", log_target=True)
@@ -100,7 +111,7 @@ class BiencoderModel(nn.Module):
             sim_primary_pos_to_add_pos = torch.einsum('bd,bpd->bk', pos_reps, ap_reps.view(pos_reps.shape[0], ap_reps.shape[0] // pos_reps.shape[0], -1))
             loss += self.args.aux_loss_consistency_positives_weight * (1 - sim_primary_pos_to_add_pos).mean()
 
-        total_n_psg = self.args.world_size * q_reps.shape[0] * self.args.train_n_passages 
+        total_n_psg = self.args.world_size * q_reps.shape[0] * self.args.train_n_passages
 
         return BiencoderOutput(loss=loss, q_reps=q_reps, p_reps=p_reps,
                                labels=labels.contiguous(),
@@ -122,7 +133,7 @@ class BiencoderModel(nn.Module):
             query=all_q_reps, key=all_p_reps, extra_key=all_ap_reps,
             n_hard_neg=self.args.n_hard_neg,
             n_rand_neg=self.args.n_rand_neg,
-            n_other_neg=self.args.n_other_neg, 
+            n_other_neg=self.args.n_other_neg,
             other_neg_sampling_strategy=self.args.other_neg_sampling_strategy,
             use_all_pairs=self.args.full_contrastive_loss,
             add_qq_regularization=self.args.add_qq_regularization,
