@@ -28,7 +28,7 @@ class BiencoderOutput(ModelOutput):
 
 def softmax_loss(scores, labels):
     log_softmax = F.log_softmax(scores, dim=1)
-    return -torch.mean(torch.gather(log_softmax, dim=1, index=labels.unsqueeze(1)).sum(dim=1), dim=0)
+    return -torch.mean(torch.gather(log_softmax, dim=1, index=labels).sum(dim=1), dim=0)
 
 class BiencoderModel(nn.Module):
     def __init__(self, args: Arguments,
@@ -41,15 +41,15 @@ class BiencoderModel(nn.Module):
             logger.info(f'Gradient Checkpointing enabled')
             self.lm_q.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
             self.lm_p.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
-        if args.use_softmax_loss:
-            self.loss_func = softmax_loss
+        if args.positive_size == 0:
+            self.cross_entropy = nn.CrossEntropyLoss(reduction='mean')
         else:
-            self.loss_func = nn.CrossEntropyLoss(reduction='mean')
+            self.cross_entropy = softmax_loss
         self.kl_loss_fn = torch.nn.KLDivLoss(reduction="batchmean", log_target=True)
         self.args = args
         self.pooler = nn.Linear(self.lm_q.config.hidden_size, args.out_dimension) if args.add_pooler else nn.Identity()
 
-        from trainer import BiencoderTrainer
+        from trainers import BiencoderTrainer
         self.trainer: Optional[BiencoderTrainer] = None
 
     def forward(self, query: Dict[str, Tensor] = None,
@@ -57,7 +57,7 @@ class BiencoderModel(nn.Module):
                 additional_passage: Dict[str, Tensor] = None):
         assert self.args.process_index >= 0
 
-        scores, labels, q_reps, p_reps, ap_reps, all_scores, all_labels = self._compute_scores(query, passage, additional_passage)
+        scores, labels, q_reps, p_reps, all_scores, all_labels = self._compute_scores(query, passage, additional_passage)
 
         start = self.args.process_index * q_reps.shape[0]
         group_indices = select_grouped_indices(scores=scores,
@@ -67,10 +67,11 @@ class BiencoderModel(nn.Module):
         if not self.args.do_kd_biencoder:
             # training biencoder from scratch
             if self.args.use_scaled_loss:
-                loss = self.loss_func(all_scores, all_labels)
+                #loss = self.cross_entropy(all_scores.to(torch.float32), all_labels.squeeze(1))
+                loss = self.cross_entropy(all_scores, all_labels)
                 loss *= self.args.world_size if self.args.loss_scale <= 0 else self.args.loss_scale
             else:
-                loss = self.loss_func(scores, labels)
+                loss = self.cross_entropy(scores, labels)
         else:
             # training biencoder with kd
             # batch_size x train_n_passage
@@ -85,22 +86,14 @@ class BiencoderModel(nn.Module):
             if self.training and self.args.kd_mask_hn:
                 scores = torch.scatter(input=scores, dim=1, index=group_indices[:, 1:], value=float('-inf'))
             if self.args.use_scaled_loss:
-                ce_loss = self.loss_func(all_scores, all_labels)
+                ce_loss = self.cross_entropy(all_scores, all_labels)
                 ce_loss *= self.args.world_size if self.args.loss_scale <= 0 else self.args.loss_scale
             else:
-                ce_loss = self.loss_func(scores, labels)
+                ce_loss = self.cross_entropy(scores, labels)
 
             loss = self.args.kd_cont_loss_weight * ce_loss + kd_loss
 
-        if self.args.aux_loss_additional_positives_weight > 0:
-            sim_query_to_add_pos = torch.einsum('bd,bpd->bk', q_reps, ap_reps.view(q_reps.shape[0], ap_reps.shape[0] // q_reps.shape[0], -1))
-            loss += self.args.aux_loss_additional_positives_weight * (1 - sim_query_to_add_pos).mean()
-        if self.args.aux_loss_consistency_positives_weight > 0:
-            pos_reps = p_reps.index_select(dim=0, index=labels)
-            sim_primary_pos_to_add_pos = torch.einsum('bd,bpd->bk', pos_reps, ap_reps.view(pos_reps.shape[0], ap_reps.shape[0] // pos_reps.shape[0], -1))
-            loss += self.args.aux_loss_consistency_positives_weight * (1 - sim_primary_pos_to_add_pos).mean()
-
-        total_n_psg = self.args.world_size * q_reps.shape[0] * self.args.train_n_passages 
+        total_n_psg = self.args.world_size * q_reps.shape[0] * self.args.train_n_passages
 
         return BiencoderOutput(loss=loss, q_reps=q_reps, p_reps=p_reps,
                                labels=labels.contiguous(),
@@ -122,7 +115,7 @@ class BiencoderModel(nn.Module):
             query=all_q_reps, key=all_p_reps, extra_key=all_ap_reps,
             n_hard_neg=self.args.n_hard_neg,
             n_rand_neg=self.args.n_rand_neg,
-            n_other_neg=self.args.n_other_neg, 
+            n_other_neg=self.args.n_other_neg,
             other_neg_sampling_strategy=self.args.other_neg_sampling_strategy,
             use_all_pairs=self.args.full_contrastive_loss,
             add_qq_regularization=self.args.add_qq_regularization,
@@ -148,7 +141,7 @@ class BiencoderModel(nn.Module):
         scores = all_scores.index_select(dim=0, index=local_query_indices)
         labels = all_labels.index_select(dim=0, index=local_query_indices)
 
-        return scores, labels, q_reps, p_reps, ap_reps, all_scores, all_labels
+        return scores, labels, q_reps, p_reps, all_scores, all_labels
 
     def _encode(self, encoder: PreTrainedModel, input_dict: dict) -> Optional[torch.Tensor]:
         if not input_dict:

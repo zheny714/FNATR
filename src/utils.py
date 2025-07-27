@@ -67,9 +67,11 @@ def select_grouped_indices(scores: torch.Tensor,
     return indices.to(scores.device)
 
 def _sample_from_matrix(
-    matrix: torch.Tensor,
-    num_samples: int,
-    strategy: Optional[str]
+        matrix: torch.Tensor,
+        num_samples: int,
+        strategy: Optional[str],
+        matrix_type: str = 'kq',
+        positive_size: int = 1  # Number of positives per query
 ) -> torch.Tensor:
     """
     Internal helper to sample from a square score matrix (kq, qq, or kk).
@@ -79,32 +81,42 @@ def _sample_from_matrix(
         num_samples: The number of items to sample if a strategy is used.
         strategy: 'hard', 'random', or None. If None, all items are returned.
     """
-    # Always mask the diagonal to prevent sampling self-similarity
-    matrix.fill_diagonal_(float('-inf'))
-
+    batch_size = matrix.shape[0] if matrix_type == 'qq' else matrix.shape[0]//positive_size
+    if matrix_type == 'qq':
+        mask = torch.eye(batch_size, dtype=torch.bool, device=matrix.device)
+    elif matrix_type == 'kq':
+        kq_blocks = [
+                        torch.ones(positive_size, 1, dtype=torch.bool, device=matrix.device)
+                    ] * batch_size
+        mask = torch.block_diag(*kq_blocks)
+    elif matrix_type == 'kk':
+        kk_blocks = [
+                        torch.ones(positive_size, positive_size, dtype=torch.bool, device=matrix.device)
+                    ] * batch_size
+        mask = torch.block_diag(*kk_blocks)
+    else:
+        ValueError('Matrix shape does not match any expected case (kq, kk, qq).')
+    # Apply the mask to prevent sampling from blocked regions
+    matrix = matrix.masked_fill(mask, float('-inf'))
+    matrix = matrix.view(batch_size, -1)
     if strategy == 'None' or strategy is None:
         # If strategy is None, use all available pairs.
         return matrix, None
-    
-    batch_size = matrix.shape[0]
-    num_available = batch_size - 1
-    
+
+    num_available = batch_size - positive_size
     effective_num_samples = min(num_samples, num_available) if num_samples >= 0 else num_available
-    
-    if effective_num_samples <= 0:
-        return torch.empty((batch_size, 0), device=matrix.device, dtype=matrix.dtype), None
 
     if strategy == 'hard':
         sampled_scores, sample_indices = torch.topk(matrix, k=effective_num_samples, dim=1)
         return sampled_scores, sample_indices
-    
+
     elif strategy == 'random':
         weights = (matrix != float('-inf')).float()
         random_indices = torch.multinomial(
             weights, num_samples=effective_num_samples, replacement=False
         )
         return torch.gather(matrix, 1, random_indices), random_indices
-    
+
     else:
         raise ValueError(f"Unknown sampling strategy: {strategy}. Choose 'hard', 'random', or None.")
 
@@ -114,13 +126,14 @@ def compute_regularization(qq, positive_docs, tau=0.5):
     group_sizes = group_membership_matrix.sum(dim=0, keepdim=True) # group_sizes[j] = number of queries in product group j.
     summed_sim_matrix = qq.T @ group_membership_matrix # summed_sim_matrix[i, j] = SUM_{t in T_j} [ sim(q_i, q_t) ]
     theta = summed_sim_matrix / group_sizes
-    regularization = (1-theta)**tau 
+    regularization = (1-theta)**tau
     return regularization
 
 def full_contrastive_scores_and_labels(
         query: torch.Tensor,
         key: torch.Tensor,
         extra_key: torch.Tensor = None,
+        positive_size: int = 1,
         n_hard_neg: int = None,
         n_rand_neg: int = None,
         n_other_neg: int = None,
@@ -133,32 +146,39 @@ def full_contrastive_scores_and_labels(
     batch_size, dim = query.shape
     train_n_passages = key.shape[0] // query.shape[0]
     labels = torch.arange(0, query.shape[0], dtype=torch.long, device=query.device)
-    labels = (labels * train_n_passages)
+    labels = labels.unsqueeze(1).repeat(1, positive_size)
+    labels = labels * train_n_passages + torch.arange(positive_size, device=query.device).unsqueeze(0)
 
-    # batch_size x dim
-    sliced_key = key.index_select(dim=0, index=labels) # positive docs
+    # Extract positive keys for each query
+    positive_indices = labels.view(-1)  # flatten the indices
+    sliced_key = key.index_select(dim=0, index=positive_indices)  # k positives
+    sliced_key = sliced_key.view(batch_size, positive_size, dim)  # reshape for easier manipulation
     assert query.shape[0] == sliced_key.shape[0]
+
+    ## batch_size x dim
+    #sliced_key = key.index_select(dim=0, index=labels) # positive docs
+    #assert query.shape[0] == sliced_key.shape[0]
 
     # Calculate Local Scores (query_i vs its own passage_block_i)
     query_reshaped = query.unsqueeze(1)
     key_reshaped = key.view(batch_size, train_n_passages, dim)
     local_qk_scores = torch.bmm(query_reshaped, key_reshaped.transpose(1, 2)).squeeze(1)
-    
+
     # batch_size x (batch_size x n_psg)
     qk_full = torch.mm(query, key.t())
 
     # logging purpose
-    #qq = torch.mm(query, query.t())
-    #res = {"qq":qq.cpu(), "query": query.cpu(), "key": key.cpu(), "qk_full": qk_full.cpu(), 'extra_key': extra_key.cpu()}
-    #torch.save(res, f"/data/data.pt")
+    qq = torch.mm(query, query.t())
+    res = {"qq":qq.cpu(), "query": query.cpu(), "key": key.cpu(), "qk_full": qk_full.cpu()}
+    torch.save(res, f"/models/data.pt")
 
     #kk_all = torch.mm(key, key.t()) # Shape: (num_keys, num_keys)
     hard_negative_indices = None
     if n_hard_neg and n_hard_neg > 0:
         # Create a list of `batch_size` blocks, each of shape (1, train_n_passages)
         local_passage_blocks = [
-            torch.ones(1, train_n_passages, dtype=torch.bool, device=query.device)
-        ] * batch_size    
+                                   torch.ones(1, train_n_passages, dtype=torch.bool, device=query.device)
+                               ] * batch_size
         # Create the block-diagonal mask identifying the local passages
         local_passage_mask = torch.block_diag(*local_passage_blocks)
         masked_qk = qk_full.masked_fill(local_passage_mask, float('-inf'))
@@ -199,7 +219,7 @@ def full_contrastive_scores_and_labels(
             # Gather the scores for the randomly sampled negatives
             random_negative_scores = torch.gather(qk_full, 1, random_negative_indices)
         # The new label for every example is 0.
-        new_labels = torch.zeros(batch_size, dtype=torch.long, device=query.device)
+        new_labels = torch.arange(positive_size, dtype=torch.long, device=query.device).repeat(batch_size).reshape(batch_size, positive_size) # (batch_size, positive_size)
         qk = torch.cat([local_qk_scores, hard_negative_scores, random_negative_scores], dim=-1)
         if not use_all_pairs:
             return qk, new_labels, None
@@ -211,13 +231,13 @@ def full_contrastive_scores_and_labels(
 
     # batch_size x batch_size
     qq = torch.mm(query, query.t())
-    kq = torch.mm(sliced_key, query.t())
-    kk = torch.mm(sliced_key, sliced_key.t())
+    kq = torch.mm(sliced_key.view(-1, dim), query.t())
+    kk = torch.mm(sliced_key.view(-1, dim), sliced_key.view(-1, dim).t())
 
-    kq_sampled, kq_indices = _sample_from_matrix(kq.clone(), n_other_neg, other_neg_sampling_strategy)
-    qq_sampled, qq_indices = _sample_from_matrix(qq.clone(), n_other_neg, other_neg_sampling_strategy)
-    kk_sampled, kk_indices = _sample_from_matrix(kk.clone(), n_other_neg, other_neg_sampling_strategy)
-    
+    kq_sampled, kq_indices = _sample_from_matrix(kq.clone(), n_other_neg, other_neg_sampling_strategy, matrix_type='kq', positive_size=positive_size)
+    qq_sampled, qq_indices = _sample_from_matrix(qq.clone(), n_other_neg, other_neg_sampling_strategy, matrix_type='qq', positive_size=positive_size)
+    kk_sampled, kk_indices = _sample_from_matrix(kk.clone(), n_other_neg, other_neg_sampling_strategy, matrix_type='kk', positive_size=positive_size)
+
     scores = torch.cat([qk, kq_sampled, qq_sampled, kk_sampled], dim=-1)
 
     sample_indices = {'qk': hard_negative_indices, 'kq': kq_indices, 'qq': qq_indices, 'kk': kk_indices}
@@ -257,6 +277,6 @@ if __name__ == '__main__':
     key = torch.randn(4 * 3, 16)
     extra_key = torch.randn(4 * 2, 16)
     scores, labels, indices = full_contrastive_scores_and_labels(query, key, extra_key, n_hard_neg=2, n_other_neg=3)
+    import pdb;pdb.set_trace()
     print(scores.shape)
-
     print(labels)

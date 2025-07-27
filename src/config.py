@@ -81,10 +81,6 @@ class Arguments(TrainingArguments):
     add_qq_regularization: bool = field(default=False, metadata={"help": "add query-query regularization for negative generation (https://arxiv.org/pdf/2311.06444)"})
     fn_kk_threshold: float = field(default=False, metadata={"help": "the threshold to remove false negatives based on passage-passage similarity"})
     embedding_dedup_threshold: float = field(default=False, metadata={"help": "the threshold to remove duplicates based on passage-passage similarity"})
-    use_softmax_loss: bool = field(default=True, metadata={"help": "use softmax loss"})
-    aux_loss_additional_positives_weight: float = field(default=0, metadata={"help": "weight for auxiliary loss between the query and the additional positives"})
-    aux_loss_consistency_positives_weight: float = field(default=0, metadata={"help": "weight for auxiliary loss between the primary positive and the additional positives"})
-
 
     # following arguments are used for encoding documents
     do_encode: bool = field(default=False, metadata={"help": "run the encoding loop"})
@@ -100,6 +96,20 @@ class Arguments(TrainingArguments):
     search_topk: int = field(default=200, metadata={"help": "return topk search results"})
     search_out_dir: str = field(default='', metadata={"help": "output directory for writing search results"})
 
+    # used for reranking
+    do_rerank: bool = field(default=False, metadata={"help": "run the reranking loop"})
+    rerank_max_length: int = field(default=256, metadata={"help": "max length for rerank inputs"})
+    rerank_in_path: str = field(default='', metadata={"help": "Path to predictions for rerank"})
+    rerank_out_path: str = field(default='', metadata={"help": "Path to write rerank results"})
+    rerank_split: str = field(default='dev', metadata={"help": "which split to rerank"})
+    rerank_batch_size: int = field(default=128, metadata={"help": "rerank batch size"})
+    rerank_depth: int = field(default=1000, metadata={"help": "rerank depth, useful for debugging purpose"})
+    rerank_forward_factor: int = field(
+        default=1,
+        metadata={"help": "forward n passages, then select top n/factor passages for backward"}
+    )
+    rerank_use_rdrop: bool = field(default=False, metadata={"help": "use R-Drop regularization for re-ranker"})
+
     # used for knowledge distillation
     do_kd_gen_score: bool = field(default=False, metadata={"help": "run the score generation for distillation"})
     kd_gen_score_split: str = field(default='dev', metadata={
@@ -111,6 +121,43 @@ class Arguments(TrainingArguments):
     do_kd_biencoder: bool = field(default=False, metadata={"help": "knowledge distillation to biencoder"})
     kd_mask_hn: bool = field(default=True, metadata={"help": "mask out hard negatives for distillation"})
     kd_cont_loss_weight: float = field(default=1.0, metadata={"help": "weight for contrastive loss"})
+
+    rlm_generator_model_name: Optional[str] = field(
+        default='google/electra-base-generator',
+        metadata={"help": "generator for replace LM pre-training"}
+    )
+    rlm_freeze_generator: Optional[bool] = field(
+        default=True,
+        metadata={'help': 'freeze generator params or not'}
+    )
+    rlm_generator_mlm_weight: Optional[float] = field(
+        default=0.2,
+        metadata={'help': 'weight for generator MLM loss'}
+    )
+    all_use_mask_token: Optional[bool] = field(
+        default=False,
+        metadata={'help': 'Do not use 80:10:10 mask, use [MASK] for all places'}
+    )
+    rlm_num_eval_samples: Optional[int] = field(
+        default=4096,
+        metadata={"help": "number of evaluation samples pre-training"}
+    )
+    rlm_max_length: Optional[int] = field(
+        default=144,
+        metadata={"help": "max length for MatchLM pre-training"}
+    )
+    rlm_decoder_layers: Optional[int] = field(
+        default=2,
+        metadata={"help": "number of transformer layers for MatchLM decoder part"}
+    )
+    rlm_encoder_mask_prob: Optional[float] = field(
+        default=0.3,
+        metadata={'help': 'mask rate for encoder'}
+    )
+    rlm_decoder_mask_prob: Optional[float] = field(
+        default=0.5,
+        metadata={'help': 'mask rate for decoder'}
+    )
 
     q_max_len: int = field(
         default=32,
@@ -163,6 +210,15 @@ class Arguments(TrainingArguments):
             assert os.path.exists(self.encode_save_dir)
             assert self.search_out_dir
             os.makedirs(self.search_out_dir, exist_ok=True)
+
+        if self.do_rerank:
+            assert os.path.exists(self.rerank_in_path)
+            logger.info('Rerank result will be written to {}'.format(self.rerank_out_path))
+            assert self.train_n_passages > 1, 'Having positive passages only does not make sense for training re-ranker'
+            assert self.train_n_passages % self.rerank_forward_factor == 0
+
+        if self.do_kd_gen_score:
+            assert os.path.exists('{}/{}.jsonl'.format(self.data_dir, self.kd_gen_score_split))
 
         if self.do_kd_biencoder:
             if self.use_scaled_loss:
