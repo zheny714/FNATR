@@ -34,11 +34,20 @@ def softmax_loss(scores, labels, beta=0.0):
 
     # Confidence regularizer (CCR) per query
     if beta > 0:
-        ccr_term = -beta * torch.mean(log_softmax, dim=1)  # Average log-prob across all pairs for each query
+        # # Compute log-prob for positive pairs
+        # positive_log_prob = torch.gather(log_softmax, dim=1, index=labels.unsqueeze(1)).squeeze(1)
+        # # Compute mean log-prob across all pairs, then subtract positive contribution
+        # all_pairs_mean = torch.mean(log_softmax, dim=1)
+        # num_passages = log_softmax.shape[1]
+        # negatives_only_mean = (all_pairs_mean * num_passages - positive_log_prob) / (num_passages - 1)
+        # ccr_term = -beta * negatives_only_mean  # Average log-prob across negative pairs only for each query
+        ccr_term = beta * torch.mean(log_softmax, dim=1)  # Average log-prob across all pairs for each query
+        logger.info(f'CCR term: {ccr_term}')
+        logger.info(f'-positive_log_probs: {-positive_log_probs}')
         combined_loss_per_query = -positive_log_probs + ccr_term
-        return torch.mean(combined_loss_per_query)
+        return torch.mean(combined_loss_per_query, dim=0)
     else:
-        return -torch.mean(positive_log_probs)
+        return -torch.mean(positive_log_probs, dim=0)
 
 class BiencoderModel(nn.Module):
     def __init__(self, args: Arguments,
@@ -142,8 +151,8 @@ class BiencoderModel(nn.Module):
 
         args = {'process_index': self.args.process_index, 'train_n_passages': self.args.train_n_passages, 'loss_scale': self.args.loss_scale, 'world_size': self.args.world_size, 'kd_cont_loss_weight': self.args.kd_cont_loss_weight}
         gpu = torch.cuda.current_device()
-        res = {'query': query, 'passage': passage, 'args': args, 'q_reps': q_reps.cpu(), 'p_reps': p_reps.cpu(), 'all_scores': all_scores.cpu(), 'sample_indices': sample_indices, 'all_labels': all_labels.cpu()}#, 'group_indices': group_indices.cpu()}
-        torch.save(res, f'/data/batch_info_{gpu}.pt')
+        # res = {'query': query, 'passage': passage, 'args': args, 'q_reps': q_reps.cpu(), 'p_reps': p_reps.cpu(), 'ap_reps': all_ap_reps.cpu(), 'all_scores': all_scores.cpu(), 'sample_indices': sample_indices, 'all_labels': all_labels.cpu()}#, 'group_indices': group_indices.cpu()}
+        # torch.save(res, f'/data/batch_info_{gpu}.pt')
 
         if self.args.l2_normalize:
             if self.args.t_warmup:
